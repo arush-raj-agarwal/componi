@@ -1,7 +1,8 @@
 /* Componi concept MVP (claude_mvp).
  * Everything here is a front-end simulation: the machine connection, brewing,
  * AI suggestions, voice interpretation, prices and orders are mocked locally.
- * No network requests are made. State is kept in localStorage. */
+ * State is kept in localStorage. The only network traffic is optional,
+ * anonymous usage analytics sent to Supabase by tracking.js (see README). */
 (() => {
   "use strict";
 
@@ -135,6 +136,22 @@
   }
   let S = load();
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { /* storage unavailable */ } };
+
+  // ---------------------------------------------------------------- tracking
+  // Thin wrapper around tracking.js; analytics must never break the app.
+  const track = (name, props = {}) => { try { window.ComponiTrack?.(name, props); } catch { /* ignore */ } };
+  const trackText = (s) => window.ComponiTrack?.text?.(s);
+  function specProps(s) {
+    const v = volumes(s), d = cleanDoses(s.doses);
+    return { drink: s.drink, size: s.size, strength: s.strength, pod: s.pod, total_ml: v.total, syrup_ml: total(d), flavours: d, flavour_count: Object.keys(d).length, recipe_id: s.recipeId || s.curatedId || null, recipe_name: s.name || null };
+  }
+  function specChanges(a, b) {
+    const out = {};
+    for (const k of ["drink", "size", "strength", "pod"]) if (a[k] !== b[k]) out[k] = [a[k], b[k]];
+    const fl = new Set([...Object.keys(cleanDoses(a.doses)), ...Object.keys(cleanDoses(b.doses))]);
+    fl.forEach((f) => { const x = a.doses?.[f] || 0, y = b.doses?.[f] || 0; if (x !== y) out[f] = [x, y]; });
+    return out;
+  }
 
   let route = "home";
   let layer = null;            // { kind, ...data }
@@ -477,6 +494,10 @@
     return out;
   }
 
+  function trackPrompt(via) {
+    track("ai_recipe_prompt", { via, prompt: trackText(aiPrompt), results: (aiCandidates || []).map((c) => c.spec.name), blocked: (aiCandidates || []).filter((c) => c.blocked).length });
+  }
+
   // ---- Recipes
   function recipesScreen() {
     const q = recipeQuery.toLowerCase();
@@ -675,10 +696,12 @@
     }
     return { type: "brew", spec, note };
   }
-  function handleVoice(text) {
+  function handleVoice(text, method = "speech") {
     voice.text = text; voice.status = "thinking"; voice.intent = null; voice.reply = ""; renderLayer();
     setTimeout(() => {
       const it = interpret(text);
+      const intent = it.type === "reply" && /didn't catch/.test(it.reply) ? "unrecognised" : it.type === "reply" ? "status_question" : it.type;
+      track("voice_command", { method, text: trackText(text), intent, drink: it.spec?.drink, note: it.note || undefined });
       voice.status = "idle";
       if (it.type === "reply") voice.reply = it.reply; else voice.intent = it;
       if (layer?.kind === "voice") renderLayer();
@@ -698,35 +721,42 @@
   }
 
   // -------------------------------------------------------------------- brew
-  function requestBrew(spec, { instant = false } = {}) {
+  function requestBrew(spec, { instant = false, source = "other" } = {}) {
     spec = { ...copy(spec), doses: cleanDoses(spec.doses) };
     const p = problems(spec);
-    if (p.length) { layer = p.length === 1 && p[0].code === "offline" ? { kind: "connect", step: 0, then: spec } : { kind: "blocked", list: p }; renderLayer(); if (layer.kind === "connect") runConnect(); return; }
-    if (instant) return startCountdown(spec);
-    startBrew(spec);
+    track("brew_requested", { source, instant, ...specProps(spec) });
+    if (p.length) {
+      track("brew_blocked", { source, reasons: p.map((x) => x.code), ...specProps(spec) });
+      layer = p.length === 1 && p[0].code === "offline" ? { kind: "connect", step: 0, then: spec, src: source } : { kind: "blocked", list: p };
+      renderLayer(); if (layer.kind === "connect") { track("connect_started", { reason: "brew" }); runConnect(); } return;
+    }
+    if (instant) return startCountdown(spec, source);
+    startBrew(spec, source);
   }
-  function startCountdown(spec) {
+  function startCountdown(spec, source) {
     cancelCountdown(true);
     let n = COUNTDOWN_S;
     const el = $("#countdown");
     const draw = () => { el.innerHTML = `<span class="cd-n">${n}</span><span class="cd-t">Brewing ${esc(specName(spec))}<small>${volumes(spec).total} mL · ${PODS[spec.pod].name}</small></span><button class="btn small light" data-action="undo">Undo</button><span class="cd-bar" style="width:${((COUNTDOWN_S - n) / COUNTDOWN_S) * 100}%;transition:width 1s linear"></span>`; };
     draw(); el.classList.add("show");
     requestAnimationFrame(() => { const b = el.querySelector(".cd-bar"); if (b) b.style.width = `${(1 / COUNTDOWN_S) * 100}%`; });
-    countdown = { spec, timer: setInterval(() => {
+    countdown = { spec, source, timer: setInterval(() => {
       n -= 1;
-      if (n <= 0) { cancelCountdown(true); startBrew(spec); return; }
+      if (n <= 0) { cancelCountdown(true); startBrew(spec, source); return; }
       draw(); requestAnimationFrame(() => { const b = el.querySelector(".cd-bar"); if (b) b.style.width = `${((COUNTDOWN_S - n + 1) / COUNTDOWN_S) * 100}%`; });
     }, 1000) };
   }
   function cancelCountdown(silent) {
     if (!countdown) return;
+    if (!silent) track("brew_undone", { source: countdown.source, ...specProps(countdown.spec) });
     clearInterval(countdown.timer); countdown = null;
     $("#countdown").classList.remove("show");
     if (!silent) toast("Cancelled — nothing was brewed.");
   }
-  function startBrew(spec) {
+  function startBrew(spec, source = "other") {
     layer = null; renderLayer();
     const v = volumes(spec);
+    track("brew_started", { source, warm_up: S.machine.power !== "ready", ...specProps(spec) });
     const steps = [];
     if (S.machine.power !== "ready") steps.push(["Waking & heating to 92 °C", 2200]);
     steps.push([`Recognising ${PODS[spec.pod].name} pod`, 900]);
@@ -735,7 +765,7 @@
     if (v.water) steps.push([`Adding ${v.water} mL hot water`, 900]);
     if (v.milk || v.foam) steps.push([DRINKS[spec.drink].ice ? `Pouring ${v.milk} mL cold milk over ice` : `Steaming ${v.milk + v.foam} mL milk`, 1700]);
     const dur = steps.reduce((s, x) => s + x[1], 0);
-    brewing = { spec, steps, dur, t0: performance.now(), p: 0, done: false };
+    brewing = { spec, source, steps, dur, t0: performance.now(), p: 0, done: false };
     S.machine.power = "ready";
     const tick = () => {
       if (!brewing || brewing.done) return;
@@ -791,9 +821,11 @@
     S.history.push({ t: Date.now(), drink: s.drink, pod: s.pod, doses: cleanDoses(s.doses) });
     S.last = copy(s);
     save(); renderBrew(); render();
+    track("brew_completed", { source: b.source, duration_s: Math.round(b.dur / 1000), ...specProps(s), pods_left: { ...S.pods }, syrup_left: { ...S.inventory }, water_left_ml: S.machine.water, brews_total: S.history.length });
   }
   function cancelBrew() {
     if (!brewing) return;
+    track("brew_stopped", { source: brewing.source, progress_pct: Math.round(brewing.p * 100), ...specProps(brewing.spec) });
     clearTimeout(brewing.raf); brewing = null; renderBrew(); render();
     toast("Brew stopped. In this simulation nothing was used.");
   }
@@ -832,9 +864,10 @@
       if (st >= 4) {
         clearInterval(iv);
         S.machine.connected = true; S.machine.lastSync = Date.now(); save();
-        const then = layer.then;
+        const then = layer.then, src = layer.src;
+        track("connect_completed", { resumed_brew: !!then });
         render();
-        if (then) { layer = null; renderLayer(); toast("Machine connected."); return requestBrew(then); }
+        if (then) { layer = null; renderLayer(); toast("Machine connected."); return requestBrew(then, { source: src }); }
       }
       renderLayer(); render();
     }, 700);
@@ -850,7 +883,7 @@
     $("#tabbar").innerHTML = tabs.map((t) => t ? `<button data-action="nav" data-route="${t[0]}" ${route === t[0] ? 'aria-current="page"' : ""}>${ic(t[0])}${t[1]}</button>` : "<span></span>").join("");
     $("#micFab").innerHTML = ic("mic");
   }
-  function go(r) { cancelCountdown(true); route = r; layer = null; renderLayer(); render(); $("#screen").scrollTop = 0; }
+  function go(r) { if (r !== route) track("screen_view", { screen: r, from: route }); cancelCountdown(true); route = r; layer = null; renderLayer(); render(); $("#screen").scrollTop = 0; }
 
   // ------------------------------------------------------------------ events
   document.addEventListener("click", (e) => {
@@ -861,37 +894,38 @@
       case "nav": go(t.dataset.route); break;
       case "close": if (layer?.kind === "voice") recognizer?.abort(); layer = null; renderLayer(); render(); break;
       // Home
-      case "toggle-onetap": S.oneTap = !S.oneTap; save(); render(); break;
+      case "toggle-onetap": S.oneTap = !S.oneTap; save(); render(); track("onetap_toggled", { on: S.oneTap }); break;
       case "quick": {
         const spec = { drink: t.dataset.drink, pod: "crema", size: "M", strength: 3, doses: {} };
-        if (S.oneTap) requestBrew(spec, { instant: true }); else { layer = { kind: "quick", spec }; renderLayer(); }
+        if (S.oneTap) requestBrew(spec, { instant: true, source: "preset_onetap" }); else { track("quick_sheet_opened", { drink: spec.drink, via: "tap" }); layer = { kind: "quick", spec }; renderLayer(); }
         break;
       }
-      case "customise": layer = { kind: "quick", spec: { drink: t.dataset.drink, pod: "crema", size: "M", strength: 3, doses: {} } }; renderLayer(); break;
+      case "customise": track("quick_sheet_opened", { drink: t.dataset.drink, via: "tune" }); layer = { kind: "quick", spec: { drink: t.dataset.drink, pod: "crema", size: "M", strength: 3, doses: {} } }; renderLayer(); break;
       case "undo": cancelCountdown(false); break;
-      case "brew-last": requestBrew(S.last, { instant: S.oneTap }); break;
-      case "brew-recipe": { const r = findRecipe(t.dataset.id); if (r) requestBrew({ ...r, recipeId: S.recipes.some((x) => x.id === r.id) ? r.id : undefined }, { instant: S.oneTap }); break; }
-      case "brew-spec": requestBrew(JSON.parse(t.dataset.spec), { instant: S.oneTap }); break;
-      case "edit-spec": S.draft = { ...JSON.parse(t.dataset.spec) }; save(); go("create"); break;
+      case "brew-last": requestBrew(S.last, { instant: S.oneTap, source: "brew_again" }); break;
+      case "brew-recipe": { const r = findRecipe(t.dataset.id); if (r) { const own = S.recipes.some((x) => x.id === r.id); requestBrew({ ...r, recipeId: own ? r.id : undefined, curatedId: own ? undefined : r.id }, { instant: S.oneTap, source: own ? "saved_recipe" : "curated_recipe" }); } break; }
+      case "brew-spec": requestBrew(JSON.parse(t.dataset.spec), { instant: S.oneTap, source: "home_suggestion" }); break;
+      case "edit-spec": track("suggestion_tweaked", {}); S.draft = { ...JSON.parse(t.dataset.spec) }; save(); go("create"); break;
       case "toggle-conn":
-        if (S.machine.connected) { S.machine.connected = false; save(); render(); toast("Simulated: machine went offline."); }
-        else { layer = { kind: "connect", step: 0 }; renderLayer(); render(); runConnect(); }
+        if (S.machine.connected) { S.machine.connected = false; save(); render(); toast("Simulated: machine went offline."); track("machine_disconnected", { simulated: true }); }
+        else { track("connect_started", { reason: "manual" }); layer = { kind: "connect", step: 0 }; renderLayer(); render(); runConnect(); }
         break;
-      case "connect": layer = { kind: "connect", step: 0, then: layer?.then }; renderLayer(); render(); runConnect(); break;
+      case "connect": track("connect_started", { reason: layer?.then ? "brew" : "manual" }); layer = { kind: "connect", step: 0, then: layer?.then, src: layer?.src }; renderLayer(); render(); runConnect(); break;
       case "power":
+        track("power_toggled", { to: S.machine.power === "standby" ? "on" : "standby" });
         if (S.machine.power === "standby") {
           S.machine.power = "heating"; render();
           setTimeout(() => { if (S.machine.power === "heating") { S.machine.power = "ready"; save(); render(); toast("Machine is hot and ready."); } }, 2500);
         } else { S.machine.power = "standby"; save(); render(); toast("Machine is in standby."); }
         break;
-      case "refill": S.machine.water = TANK_ML; save(); layer = null; renderLayer(); render(); toast("Water tank marked as full."); break;
+      case "refill": track("water_refilled", { level_before_ml: S.machine.water }); S.machine.water = TANK_ML; save(); layer = null; renderLayer(); render(); toast("Water tank marked as full."); break;
       // Quick sheet
       case "q-size": layer.spec.size = v; renderLayer(); break;
       case "q-strength": layer.spec.strength = Number(v); renderLayer(); break;
       case "q-pod": layer.spec.pod = v; renderLayer(); break;
       case "q-flavour": layer.spec.doses[v] = (layer.spec.doses[v] || 0) > 0 ? 0 : SHOT_ML; layer.spec.doses = cleanDoses(layer.spec.doses); renderLayer(); break;
-      case "q-more": S.draft = copy(layer.spec); delete S.draft.name; save(); go("create"); break;
-      case "q-brew": requestBrew(layer.spec); break;
+      case "q-more": track("quick_fine_tune", { drink: layer.spec.drink }); S.draft = copy(layer.spec); delete S.draft.name; save(); go("create"); break;
+      case "q-brew": requestBrew(layer.spec, { source: "quick_sheet" }); break;
       // Create
       case "c-drink": S.draft.drink = v; delete S.draft.name; save(); render(); break;
       case "c-pod": S.draft.pod = v; save(); render(); break;
@@ -900,33 +934,34 @@
       case "c-step": setDose(t.dataset.f, (S.draft.doses[t.dataset.f] || 0) + Number(t.dataset.d)); break;
       case "c-reset": S.draft = { drink: "latte", pod: "crema", size: "M", strength: 3, doses: {} }; aiCandidates = null; save(); render(); break;
       case "c-save": layer = { kind: "save", spec: copy(S.draft), from: "create" }; renderLayer(); break;
-      case "c-brew": requestBrew(S.draft); break;
-      case "ai-example": aiPrompt = t.dataset.t; aiCandidates = generate(aiPrompt); render(); break;
-      case "ai-use": { const c = aiCandidates[Number(t.dataset.i)]; S.draft = copy(c.spec); aiCandidates = null; save(); render(); toast("Recipe loaded — adjust anything before brewing."); $(".preview")?.scrollIntoView({ behavior: "smooth" }); break; }
+      case "c-brew": requestBrew(S.draft, { source: "create" }); break;
+      case "ai-example": aiPrompt = t.dataset.t; aiCandidates = generate(aiPrompt); render(); trackPrompt("example"); break;
+      case "ai-use": { const c = aiCandidates[Number(t.dataset.i)]; track("ai_recipe_used", { rank: Number(t.dataset.i) + 1, name: c.spec.name, ...specProps(c.spec) }); S.draft = copy(c.spec); aiCandidates = null; save(); render(); toast("Recipe loaded — adjust anything before brewing."); $(".preview")?.scrollIntoView({ behavior: "smooth" }); break; }
       // Recipes
-      case "r-tab": recipeTab = v; render(); break;
-      case "r-edit": { const r = findRecipe(t.dataset.id); S.draft = { name: r.name, drink: r.drink, pod: r.pod, size: r.size, strength: r.strength, doses: { ...r.doses } }; save(); go("create"); break; }
-      case "r-del": { const r = S.recipes.find((x) => x.id === t.dataset.id); S.recipes = S.recipes.filter((x) => x.id !== t.dataset.id); save(); render(); toast(`Deleted “${r?.name}”.`); break; }
+      case "r-tab": recipeTab = v; render(); track("recipes_tab_viewed", { tab: v }); break;
+      case "r-edit": { const r = findRecipe(t.dataset.id); track("recipe_edit_opened", { recipe_id: r.id, recipe_name: r.name }); S.draft = { name: r.name, drink: r.drink, pod: r.pod, size: r.size, strength: r.strength, doses: { ...r.doses } }; save(); go("create"); break; }
+      case "r-del": { const r = S.recipes.find((x) => x.id === t.dataset.id); track("recipe_deleted", { recipe_id: r?.id, recipe_name: r?.name }); S.recipes = S.recipes.filter((x) => x.id !== t.dataset.id); save(); render(); toast(`Deleted “${r?.name}”.`); break; }
       // Supplies
-      case "assort": if (v !== S.cassette) { layer = null; S.cassette = v; S.inventory = Object.fromEntries(ASSORTMENTS[v].flavours.map((f) => [f, CASSETTE_ML])); save(); render(); toast(`Simulated: ${ASSORTMENTS[v].name} fitted (full).`); } break;
-      case "fit-cassette": S.inventory = Object.fromEntries(fitted().map((f) => [f, CASSETTE_ML])); save(); render(); toast("Simulated: fresh cassette fitted."); break;
+      case "assort": if (v !== S.cassette) { track("cassette_changed", { from: S.cassette, to: v, syrup_left_before: { ...S.inventory } }); layer = null; S.cassette = v; S.inventory = Object.fromEntries(ASSORTMENTS[v].flavours.map((f) => [f, CASSETTE_ML])); save(); render(); toast(`Simulated: ${ASSORTMENTS[v].name} fitted (full).`); } break;
+      case "fit-cassette": track("cassette_refitted", { assortment: S.cassette, syrup_left_before: { ...S.inventory } }); S.inventory = Object.fromEntries(fitted().map((f) => [f, CASSETTE_ML])); save(); render(); toast("Simulated: fresh cassette fitted."); break;
       case "o-pod": orderPod = v; render(); break;
       case "o-qty": orderPacks = clamp(orderPacks + Number(t.dataset.d), 1, 10); render(); break;
-      case "o-review": layer = { kind: "order" }; renderLayer(); break;
+      case "o-review": track("order_review_opened", { pod: orderPod, packs: orderPacks, via: "supplies" }); layer = { kind: "order" }; renderLayer(); break;
       case "o-confirm": {
         const p = PODS[orderPod];
         S.orders.push({ id: uid(), what: `${orderPacks} × ${p.name}`, price: orderPacks * p.price, date: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short" }), status: `Arrives ${dateIn(3)}`, pod: orderPod, packs: orderPacks });
+        track("order_placed", { pod: orderPod, packs: orderPacks, price: orderPacks * p.price, pods_before: S.pods[orderPod], subscribed: !!S.subscription });
         S.pods[orderPod] += orderPacks * p.pack; // simulate instant arrival for the demo
         save(); layer = null; renderLayer(); render(); toast("Order placed (simulated). Pods added to stock for the demo.");
         break;
       }
       case "s-cad": subCadence = Number(v); render(); break;
-      case "s-review": layer = { kind: "sub" }; renderLayer(); break;
-      case "s-confirm": S.subscription = { cadence: subCadence, price: subPrice(subCadence), next: dateIn(5), what: `${ASSORTMENTS[S.cassette].name} + 2 × ${PODS.crema.name}` }; S.orders.push({ id: uid(), what: "Componi Box subscription", price: subPrice(subCadence), date: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short" }), status: `First delivery ${dateIn(5)}` }); save(); layer = null; renderLayer(); render(); toast("Subscribed (simulated)."); break;
-      case "s-change": if (S.subscription) { S.subscription.cadence = Number(v); S.subscription.price = subPrice(Number(v)); save(); render(); toast(`Deliveries every ${v} weeks from the next box.`); } break;
-      case "s-cancel": layer = { kind: "cancel" }; renderLayer(); break;
-      case "s-cancel-confirm": S.subscription = null; save(); layer = null; renderLayer(); render(); toast("Subscription cancelled."); break;
-      case "reset": localStorage.removeItem(KEY); S = seed(); aiCandidates = null; go("home"); toast("Demo data reset."); break;
+      case "s-review": track("subscription_review_opened", { cadence_weeks: subCadence }); layer = { kind: "sub" }; renderLayer(); break;
+      case "s-confirm": track("subscription_started", { cadence_weeks: subCadence, price: subPrice(subCadence), assortment: S.cassette }); S.subscription = { started: Date.now(), cadence: subCadence, price: subPrice(subCadence), next: dateIn(5), what: `${ASSORTMENTS[S.cassette].name} + 2 × ${PODS.crema.name}` }; S.orders.push({ id: uid(), what: "Componi Box subscription", price: subPrice(subCadence), date: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short" }), status: `First delivery ${dateIn(5)}` }); save(); layer = null; renderLayer(); render(); toast("Subscribed (simulated)."); break;
+      case "s-change": if (S.subscription) { track("subscription_changed", { from_weeks: S.subscription.cadence, to_weeks: Number(v) }); S.subscription.cadence = Number(v); S.subscription.price = subPrice(Number(v)); save(); render(); toast(`Deliveries every ${v} weeks from the next box.`); } break;
+      case "s-cancel": track("subscription_cancel_opened", { cadence_weeks: S.subscription?.cadence }); layer = { kind: "cancel" }; renderLayer(); break;
+      case "s-cancel-confirm": track("subscription_cancelled", { cadence_weeks: S.subscription?.cadence, days_active: S.subscription?.started ? Math.round((Date.now() - S.subscription.started) / 864e5) : null }); S.subscription = null; save(); layer = null; renderLayer(); render(); toast("Subscription cancelled."); break;
+      case "reset": track("demo_reset", { brews_total: S.history.length }); localStorage.removeItem(KEY); S = seed(); aiCandidates = null; go("home"); toast("Demo data reset."); break;
       // Brew overlay
       case "brew-cancel": cancelBrew(); break;
       case "brew-close": brewing = null; renderBrew(); render(); break;
@@ -934,34 +969,39 @@
       case "fb": {
         const labels = { right: "Just right", sweet: "Too sweet", notsweet: "Not sweet enough", strong: "Too strong", weak: "Too weak" };
         S.profile.feedback.push({ t: Date.now(), fb: v, drink: brewing.spec.drink });
+        track("feedback_given", { value: v, via: "brew", source: brewing.source, ...specProps(brewing.spec) });
         save();
         if (v === "right") { toast("Noted — Componi will favour this balance."); brewing = null; renderBrew(); render(); break; }
         const before = copy(brewing.spec);
         const { after, reason } = adjust(before, v);
         brewing = null; renderBrew();
-        layer = { kind: "ai", before, after, reason, fb: labels[v] }; renderLayer();
+        layer = { kind: "ai", before, after, reason, fb: labels[v], code: v, via: "brew" }; renderLayer();
+        track("ai_adjust_shown", { feedback: v, via: "brew", changes: specChanges(before, after) });
         break;
       }
       case "ai-accept": {
         const { after, before } = layer;
+        track("ai_adjust_decision", { decision: "accept", feedback: layer.code, via: layer.via, changes: specChanges(before, after) });
         S.last = copy(after);
         const rec = before.recipeId && S.recipes.find((r) => r.id === before.recipeId);
         if (rec) Object.assign(rec, { drink: after.drink, pod: after.pod, size: after.size, strength: after.strength, doses: cleanDoses(after.doses) });
         save(); layer = null; renderLayer(); render(); toast(rec ? `Updated “${rec.name}” for next time.` : "Saved as your next cup — see “Brew again” on Home.");
         break;
       }
-      case "ai-edit": S.draft = copy(layer.after); save(); go("create"); break;
-      case "ai-discard": layer = null; renderLayer(); toast("Kept your recipe unchanged."); break;
+      case "ai-edit": track("ai_adjust_decision", { decision: "edit", feedback: layer.code, via: layer.via, changes: specChanges(layer.before, layer.after) }); S.draft = copy(layer.after); save(); go("create"); break;
+      case "ai-discard": track("ai_adjust_decision", { decision: "discard", feedback: layer.code, via: layer.via, changes: specChanges(layer.before, layer.after) }); layer = null; renderLayer(); toast("Kept your recipe unchanged."); break;
       // Voice
-      case "voice-open": cancelCountdown(true); voice = { status: "idle", text: "", intent: null, reply: "" }; layer = { kind: "voice" }; renderLayer(); break;
+      case "voice-open": track("voice_opened", { speech_available: speechAvailable() }); cancelCountdown(true); voice = { status: "idle", text: "", intent: null, reply: "" }; layer = { kind: "voice" }; renderLayer(); break;
       case "voice-listen": listen(); break;
-      case "voice-ex": handleVoice(t.dataset.t); break;
-      case "voice-confirm": { const s = voice.intent.spec; layer = null; renderLayer(); requestBrew(s); break; }
-      case "voice-edit": S.draft = copy(voice.intent.spec); delete S.draft.recipeId; save(); go("create"); break;
-      case "voice-order": orderPod = voice.intent.pod; orderPacks = voice.intent.qty; route = "supplies"; render(); layer = { kind: "order" }; renderLayer(); break;
+      case "voice-ex": handleVoice(t.dataset.t, "example"); break;
+      case "voice-confirm": { const s = voice.intent.spec; layer = null; renderLayer(); requestBrew(s, { source: "voice" }); break; }
+      case "voice-edit": track("voice_edit", { ...specProps(voice.intent.spec) }); S.draft = copy(voice.intent.spec); delete S.draft.recipeId; save(); go("create"); break;
+      case "voice-order": track("order_review_opened", { pod: voice.intent.pod, packs: voice.intent.qty, via: "voice" }); orderPod = voice.intent.pod; orderPacks = voice.intent.qty; route = "supplies"; render(); layer = { kind: "order" }; renderLayer(); break;
       case "voice-feedback": {
         const before = copy(S.last); const { after, reason } = adjust(before, voice.intent.fb);
-        layer = { kind: "ai", before, after, reason, fb: voice.intent.label }; renderLayer(); break;
+        track("feedback_given", { value: voice.intent.fb, via: "voice", ...specProps(before) });
+        layer = { kind: "ai", before, after, reason, fb: voice.intent.label, code: voice.intent.fb, via: "voice" }; renderLayer();
+        track("ai_adjust_shown", { feedback: voice.intent.fb, via: "voice", changes: specChanges(before, after) }); break;
       }
     }
   });
@@ -970,13 +1010,14 @@
     if (!f) return;
     e.preventDefault();
     const kind = f.dataset.form;
-    if (kind === "ai") { aiPrompt = f.q.value.trim(); if (!aiPrompt) return; aiCandidates = generate(aiPrompt); render(); }
-    if (kind === "voice") { const t = f.t.value.trim(); if (t) handleVoice(t); }
+    if (kind === "ai") { aiPrompt = f.q.value.trim(); if (!aiPrompt) return; aiCandidates = generate(aiPrompt); render(); trackPrompt("typed"); }
+    if (kind === "voice") { const t = f.t.value.trim(); if (t) handleVoice(t, "typed"); }
     if (kind === "save") {
       const name = f.n.value.trim() || specName(layer.spec);
       const r = { id: uid(), name, drink: layer.spec.drink, pod: layer.spec.pod, size: layer.spec.size, strength: layer.spec.strength, doses: cleanDoses(layer.spec.doses), created: Date.now() };
       S.recipes.unshift(r);
       if (layer.from === "brew") S.last = { ...copy(r), recipeId: r.id };
+      track("recipe_saved", { from: layer.from, named: !!f.n.value.trim(), ...specProps({ ...r, recipeId: r.id }) });
       save(); layer = null; renderLayer(); render(); toast(`Saved “${name}” to favourites.`);
     }
   });
